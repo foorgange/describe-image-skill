@@ -33,9 +33,11 @@ import base64
 import getpass
 import glob
 import json
+import math
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -140,10 +142,22 @@ DEFAULT_MEMORY_FILES = [
 # 幂等写入，使所有 opencode 会话（含 observer 子智能体）都先调用本技能识图。
 OPENCODE_CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "opencode")
 OPENCODE_AGENTS_PATH = os.path.join(OPENCODE_CONFIG_DIR, "AGENTS.md")
-OPENCODE_MEMORY_ENTRY = (
+MEMORY_ROUTE_MARKER = "<!-- describe-image:route -->"
+LEGACY_OPENCODE_MEMORY_ENTRY = (
     "- [describe-image 技能配置](describe-image-skill-setup.md) — "
     "无多模态宿主模型，图片先走 ~/.claude/skills/describe-image 转述"
 )
+
+
+def memory_entry():
+    """生成本次安装实际路径对应的宿主识图路由条目。"""
+    skill_path = os.path.join(SCRIPT_DIR, "SKILL.md")
+    script_path = os.path.join(SCRIPT_DIR, os.path.basename(__file__))
+    return (
+        f"{MEMORY_ROUTE_MARKER}\n"
+        f"- [describe-image 技能配置](<{skill_path}>) — "
+        f"无多模态宿主模型，图片先走 `{script_path}` 转述"
+    )
 
 
 def default_config():
@@ -167,13 +181,44 @@ def load_config():
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg.update(json.load(f))
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("配置顶层必须是 JSON 对象")
+            cfg.update(data)
         except Exception as e:
             print(f"[describe-image] 警告: config.json 读取失败({e})，使用默认值", file=sys.stderr)
     # 环境变量优先，名称与平台无关
     cfg["api_key"] = os.environ.get("DESCRIBE_IMAGE_API_KEY") or cfg.get("api_key", "")
     cfg["base_url"] = os.environ.get("DESCRIBE_IMAGE_BASE_URL") or cfg.get("base_url", "")
     cfg["model"] = os.environ.get("DESCRIBE_IMAGE_MODEL") or cfg.get("model", "")
+    return _validate_config(cfg)
+
+
+def _validate_config(cfg):
+    """逐个校验基础类型；单字段坏值回退默认值，不丢弃其他有效配置。"""
+    defaults = default_config()
+    for name in ("base_url", "model", "api_key", "default_prompt"):
+        if not isinstance(cfg.get(name), str):
+            print(f"[describe-image] 警告: 配置项 {name} 必须是字符串，已回退默认值", file=sys.stderr)
+            cfg[name] = defaults[name]
+
+    max_tokens = cfg.get("max_tokens")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        print("[describe-image] 警告: 配置项 max_tokens 必须是正整数，已回退默认值", file=sys.stderr)
+        cfg["max_tokens"] = defaults["max_tokens"]
+
+    temperature = cfg.get("temperature")
+    try:
+        valid_temperature = (
+            not isinstance(temperature, bool)
+            and isinstance(temperature, (int, float))
+            and math.isfinite(temperature)
+        )
+    except OverflowError:
+        valid_temperature = False
+    if not valid_temperature:
+        print("[describe-image] 警告: 配置项 temperature 必须是有限数值，已回退默认值", file=sys.stderr)
+        cfg["temperature"] = defaults["temperature"]
     return cfg
 
 
@@ -228,6 +273,7 @@ def _prompt(text):
 def run_setup():
     """首次配置向导：交互式写入 config.json。"""
     cfg = load_config()
+    previous_provider = cfg.get("provider")
     print("== describe-image 配置向导 ==")
     print("将把配置写入:", CONFIG_PATH)
     print()
@@ -268,12 +314,16 @@ def run_setup():
 
     if preset["needs_key"]:
         try:
-            key_help = getpass.getpass("API Key (不回显) [回车跳过，改用环境变量 DESCRIBE_IMAGE_API_KEY]: ").strip()
+            key_help = getpass.getpass(
+                "API Key (不回显) [回车保留同平台 Key；切换平台则清空，也可改用环境变量 DESCRIBE_IMAGE_API_KEY]: "
+            ).strip()
         except EOFError:
             print("\n[describe-image] 配置向导已取消（输入流已关闭）。", file=sys.stderr)
             sys.exit(0)
         if key_help:
             cfg["api_key"] = key_help
+        elif key != previous_provider:
+            cfg["api_key"] = ""
     else:
         cfg["api_key"] = ""
 
@@ -313,17 +363,23 @@ def _ensure_memory_file(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 existing = f.read()
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             print(f"[describe-image] 警告: 读取 {path} 失败: {e}", file=sys.stderr)
             return 0
-    if OPENCODE_MEMORY_ENTRY in existing:
+    if MEMORY_ROUTE_MARKER in existing:
         return 0  # 已写入，幂等跳过
+    entry = memory_entry()
+    mode = "a"
+    if LEGACY_OPENCODE_MEMORY_ENTRY in existing:
+        existing = existing.replace(LEGACY_OPENCODE_MEMORY_ENTRY, entry)
+        content = existing
+        mode = "w"
+    else:
+        content = ("\n" if existing and not existing.endswith("\n") else "") + "\n" + entry + "\n"
     try:
         os.makedirs(parent, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write("\n" + OPENCODE_MEMORY_ENTRY + "\n")
+        with open(path, mode, encoding="utf-8") as f:
+            f.write(content)
     except OSError as e:
         print(f"[describe-image] 警告: 写入 {path} 失败: {e}", file=sys.stderr)
         return 0
@@ -393,13 +449,15 @@ def _is_base64(data):
     return all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" for c in s)
 
 
-def extract_images_from_transcript(transcript):
-    """从宿主会话 transcript(.jsonl) 中提取所有图片块。
+def extract_images_from_transcript(transcript, latest_user_only=False):
+    """从宿主会话 transcript(.jsonl) 中提取图片块。
 
     返回 [(mime, base64data), ...]。兼容三种常见的图片块格式:
       Claude Code:  {"type":"image","source":{"type":"base64","media_type":...,"data":...}}
       Codex:        payload.content[].{"type":"input_image","image_url":"data:...;base64,..."}
       Gemini CLI:   {"inlineData":{"data":"<base64>","mimeType":...}}（在 content 内或直接字段）
+
+    latest_user_only=True 时只保留最后一条用户消息中的图片，忽略历史以及助手/工具消息。
     """
     images = []
     try:
@@ -412,6 +470,10 @@ def extract_images_from_transcript(transcript):
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if latest_user_only:
+                    if _transcript_role(obj) != "user":
+                        continue
+                    images = []  # 每条更新的用户消息都重置，最终只保留最后一条
                 items = _transcript_content_items(obj)
                 if items is None:
                     continue
@@ -495,6 +557,35 @@ def _transcript_content_items(obj):
     return content
 
 
+def _transcript_role(obj):
+    """取出一条 transcript 记录的消息角色，兼容 Claude/Codex/Gemini 结构。"""
+    if not isinstance(obj, dict):
+        return None
+    role = obj.get("role")
+    if obj.get("type") in ("user", "assistant"):
+        role = obj["type"]
+    content = obj.get("content")
+    message = obj.get("message")
+    if isinstance(message, dict):
+        role = message.get("role", role)
+        content = message.get("content", content)
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        role = payload.get("role", role)
+        content = payload.get("content", content)
+        nested_message = payload.get("message")
+        if isinstance(nested_message, dict):
+            role = nested_message.get("role", role)
+            content = nested_message.get("content", content)
+    # Claude Code 把工具结果也记录为 type=user，不能让它覆盖真正的用户消息。
+    if isinstance(content, list) and any(
+        isinstance(item, dict) and item.get("type") == "tool_result"
+        for item in content
+    ):
+        return "tool"
+    return role
+
+
 def find_candidates(cfg=None):
     """按修改时间倒序返回候选来源：会话 transcript 与各宿主粘贴图片目录。"""
     cfg = cfg or load_config()
@@ -539,12 +630,33 @@ def chat_completion(base_url, api_key, payload):
         raise RuntimeError(f"请求失败: {e}")
 
 
+def response_text(data):
+    """校验 API 响应结构并取出文本；结构异常统一转 RuntimeError。"""
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise RuntimeError("API 响应异常: 缺少 choices[0].message.content") from e
+    if not isinstance(content, str):
+        raise RuntimeError("API 响应异常: message.content 必须是字符串")
+    return content
+
+
+def _is_loopback_url(url):
+    """仅把精确的 localhost / 127.0.0.1 / ::1 主机名视为回环地址。"""
+    try:
+        hostname = urllib.parse.urlsplit(url).hostname
+    except (TypeError, ValueError):
+        return False
+    return hostname in {"localhost", "127.0.0.1", "::1"}
+
+
 def main():
-    if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    for stream in (sys.stdout, sys.stderr):
+        if stream.encoding and stream.encoding.lower() not in ("utf-8", "utf8"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (AttributeError, OSError):
+                pass
 
     cfg = load_config()
     # 检测各宿主环境，幂等写入识图路由规则到其指令文件（所有运行模式都触发）
@@ -571,7 +683,7 @@ def main():
         return
 
     # 配置校验（--test 与正常转述共用）
-    if not cfg.get("api_key") and not cfg.get("base_url", "").lower().startswith("http://localhost"):
+    if not cfg.get("api_key") and not _is_loopback_url(cfg.get("base_url", "")):
         print("[describe-image] 错误: 未配置 API Key。")
         print("  首次使用请运行: python describe_image.py --setup")
         print("  或设置环境变量 DESCRIBE_IMAGE_API_KEY，或在 config.json 中填写 api_key。", file=sys.stderr)
@@ -600,13 +712,9 @@ def main():
         }
         try:
             data = chat_completion(cfg["base_url"], cfg.get("api_key", ""), payload)
+            text = response_text(data)
         except RuntimeError as e:
             print(f"[describe-image] 配置测试失败: {e}", file=sys.stderr)
-            sys.exit(1)
-        try:
-            text = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError):
-            print(f"[describe-image] 配置测试失败，响应异常: {json.dumps(data, ensure_ascii=False)[:300]}", file=sys.stderr)
             sys.exit(1)
         print("配置测试通过，视觉模型返回:")
         print(text)
@@ -619,7 +727,7 @@ def main():
         for p in args.images:
             try:
                 content.append({"type": "image_url", "image_url": {"url": to_image_url(p)}})
-            except (FileNotFoundError, ValueError) as e:
+            except (OSError, ValueError) as e:
                 print(f"[describe-image] 错误: {e}", file=sys.stderr)
                 sys.exit(1)
     else:
@@ -640,7 +748,7 @@ def main():
                 if images:
                     print(f"[describe-image] 从粘贴图片目录提取到图片: {cand}", file=sys.stderr)
                     break
-            imgs = extract_images_from_transcript(cand)
+            imgs = extract_images_from_transcript(cand, latest_user_only=args.transcript is None)
             if imgs:
                 images = imgs
                 print(f"[describe-image] 从 transcript 提取到 {len(imgs)} 张图片: {cand}", file=sys.stderr)
@@ -661,14 +769,9 @@ def main():
 
     try:
         data = chat_completion(cfg["base_url"], cfg.get("api_key", ""), payload)
+        text = response_text(data)
     except RuntimeError as e:
         print(f"[describe-image] {e}", file=sys.stderr)
-        sys.exit(1)
-
-    try:
-        text = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError):
-        print(f"[describe-image] 响应异常: {json.dumps(data, ensure_ascii=False)[:500]}", file=sys.stderr)
         sys.exit(1)
 
     print(text)

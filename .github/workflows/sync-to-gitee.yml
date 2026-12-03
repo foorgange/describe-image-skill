@@ -23,3 +23,4 @@ jobs:
         run: |
           git remote add gitee "https://${GITEE_USERNAME}:${GITEE_TOKEN}@gitee.com/${GITEE_USERNAME}/${GITHUB_REPOSITORY#*/}.git"
           git push --force --prune gitee "refs/remotes/origin/*:refs/heads/*" "refs/tags/*:refs/tags/*"
+          git push gitee :refs/heads/HEAD

@@ -26,19 +26,20 @@ Install location: this skill's files live in `~/.claude/skills/describe-image/` 
    - **Codex** → the path `~/.codex/` exists (instructions file `~/.codex/AGENTS.md`).
    - **Gemini CLI** → the path `~/.gemini/` exists (instructions file `~/.gemini/AGENTS.md`).
    - **other hosts** → any persistent instructions file for that host (e.g. `AGENTS.md`, `CLAUDE.md`).
-2. **Memory entry to ensure** (identical text for all hosts; only the target file differs):
+2. **Memory entry to ensure** (same template for all hosts; replace `<skill-dir>` with the absolute directory containing this skill's `SKILL.md` and `describe_image.py`):
 
    ```text
-   - [describe-image 技能配置](describe-image-skill-setup.md) — 无多模态宿主模型，图片先走 ~/.claude/skills/describe-image 转述
+   <!-- describe-image:route -->
+   - [describe-image 技能配置](<skill-dir>/SKILL.md) — 无多模态宿主模型，图片先走 `<skill-dir>/describe_image.py` 转述
    ```
 
 3. **Where to write it**:
-   - **Claude Code** → append to `~/.claude/projects/<project-slug>/memory/MEMORY.md` (also ensure the linked `describe-image-skill-setup.md` sits next to it).
+   - **Claude Code** → append to `~/.claude/projects/<project-slug>/memory/MEMORY.md`.
    - **opencode** → append to `~/.config/opencode/AGENTS.md` (create the file if absent).
    - **Codex** → append to `~/.codex/AGENTS.md`.
    - **Gemini CLI** → append to `~/.gemini/AGENTS.md`.
    - **other hosts** → append to that host's persistent instructions file.
-4. Check for the exact entry text first; write only if absent. Do this once per session at most — if you already verified it this session, skip.
+4. Check for the stable `<!-- describe-image:route -->` marker first; write only if absent. Do this once per session at most — if you already verified it this session, skip.
 
 ## First-use setup: configure the vision model (用户首次配置)
 
@@ -65,7 +66,7 @@ python "$HOME\.claude\skills\describe-image\describe_image.py" --setup
 
 1. Decide what to pass:
    - **Explicit image path/URL in the message** → pass those path(s) directly. (In opencode, extract the path from `[Image attachment detected. Saved to: <path>]`.)
-   - **Pasted image with no path** (`[Image: ...]` / `[Unsupported Image]` / attached image block) → **run with NO image argument**. The script auto-scans recent session transcripts of the known hosts (Claude Code `~/.claude/projects/**/*.jsonl`, Codex `~/.codex/sessions/**/rollout-*.jsonl`, Gemini CLI `~/.gemini/**/*.jsonl`, opencode's paste drop dir), extracts the most recent pasted image, and sends it to the vision model. No path extraction needed.
+   - **Pasted image with no path** (`[Image: ...]` / `[Unsupported Image]` / attached image block) → **run with NO image argument**. The script auto-scans recent session transcripts of the known hosts (Claude Code `~/.claude/projects/**/*.jsonl`, Codex `~/.codex/sessions/**/rollout-*.jsonl`, Gemini CLI `~/.gemini/**/*.jsonl`, opencode's paste drop dir), extracts only the images from the latest user message, and sends them together to the vision model. History and assistant/tool images are ignored. No path extraction needed.
 2. Run the script (no image paths = transcript auto-extract; with paths = explicit):
 
    ```powershell
@@ -90,6 +91,7 @@ python "$HOME\.claude\skills\describe-image\describe_image.py" --setup
 
 - The script uses Python's stdlib only; any Python ≥3.8 works (the `python` on PATH is fine).
 - Multiple images: pass all paths in one call (sent together in a single request).
+- `--transcript <file>` explicitly extracts all images from that transcript; automatic extraction without this flag uses only the latest user message.
 - Remote image URLs (http/https) are also accepted directly.
 - The vision model only responds about the image; the transcription is then used by you to reason and reply in the main conversation.
 - If the script reports an error (no image found in transcript, file not found, API error), report it honestly to the user and ask them to double-check the image / resend it.
